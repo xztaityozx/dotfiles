@@ -1,0 +1,40 @@
+#!/usr/bin/env zsh
+
+# clipimg はクリップボードの画像を PNG で書き出し、書き出したパスを出力する
+# Usage: clipimg [output.png]  省略時は ./clipboard-YYYYmmdd-HHMMSS.png
+
+out="${1:-clipboard-$(date +%Y%m%d-%H%M%S).png}"
+if [[ -e "$out" ]]; then
+  echo "clipimg: $out already exists" >&2
+  exit 1
+fi
+
+if type osascript &>/dev/null; then
+  osascript - "${out:A}" <<'EOF' &>/dev/null
+on run argv
+  set png to the clipboard as «class PNGf»
+  set f to open for access POSIX file (item 1 of argv) with write permission
+  write png to f
+  close access f
+end run
+EOF
+elif type powershell.exe &>/dev/null; then
+  winpath="$(wslpath -w "${out:A}")"
+  powershell.exe -NoProfile -Command "
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    \$img = [Windows.Forms.Clipboard]::GetImage()
+    if (-not \$img) { exit 1 }
+    \$img.Save('${winpath//\'/\'\'}', [Drawing.Imaging.ImageFormat]::Png)
+  " &>/dev/null
+else
+  echo "clipimg: osascript or powershell.exe is required" >&2
+  exit 1
+fi
+
+if [[ $? -ne 0 || ! -s "$out" ]]; then
+  rm -f "$out"
+  echo "clipimg: no image in clipboard" >&2
+  exit 1
+fi
+
+echo "$out"

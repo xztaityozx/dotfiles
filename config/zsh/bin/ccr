@@ -1,0 +1,126 @@
+#!/usr/bin/env zsh
+# claude --resume の fzf フロントエンド
+# usage: cc-resume [-a] [claude への追加引数...]
+#   -a: 全プロジェクトを対象にする
+
+# 人間のプロンプト抽出 (jq 共通定義)
+JQ_DEFS='
+def text: .message.content | if type=="string" then . else map(select(.type=="text").text) | join("\n") end;
+def fmt: if startswith("<command-message>") then
+    (capture("<command-name>(?<n>[^<]*)</command-name>").n)
+    + ((capture("<command-args>(?<a>[\\s\\S]*)</command-args>").a // "") | if . == "" then "" else " " + . end)
+  else . end;
+def prompt: select(.type=="user" and (.isSidechain|not) and (.isMeta|not) and (.isCompactSummary|not)
+                   and (.origin.kind // "human")=="human")
+  | text
+  | select(length>0 and (startswith("[Request interrupted")|not)
+           and ((startswith("<") and (startswith("<command-message>")|not))|not))
+  | fmt;
+def local: sub("\\.[0-9]+Z$";"Z") | fromdate | strflocaltime("%Y-%m-%d %H:%M");
+'
+
+preview() {
+  setopt localoptions extendedglob
+  local W=${FZF_PREVIEW_COLUMNS:-80} H=${FZF_PREVIEW_LINES:-40}
+  local bw=$((W-4)) R=$((H-3))
+  local -a f
+  # NUL 区切りで受けて空の値でも位置がずれないようにする
+  f=("${(@0)$(jq -nR --raw-output0 "$JQ_DEFS"'
+    [inputs|fromjson?] |
+    ([.[]|select(.type=="ai-title").aiTitle]|last) as $title
+    | [.[]|prompt] as $ps
+    | ([.[]|select(.type=="assistant" and (.isSidechain|not)).message.content[]?|select(.type=="text").text]|last) as $res
+    | ([.[]|select(.cwd).cwd]|first) as $cwd
+    | ([.[]|select(.gitBranch).gitBranch]|first) as $br
+    | ([.[]|select(.timestamp).timestamp]|last) as $ts
+    | ($title // ""), ($cwd // ""), ($br // ""),
+      (if $ts then $ts|local else "" end), ($ps[0] // ""), ($res // "")
+  ' $1)}")
+  local title=$f[1] cwd=${f[2]/#$HOME/\~} br=$f[3] ts=$f[4]
+
+  # box <label> <本文行数> <本文>
+  box() {
+    local label=$1 n=$2 line plain pad
+    local -a lines
+    if [[ -n $label ]]; then
+      pad=$((W-3-${(m)#label}))
+      print -r -- "╭─${label}${(l:$pad::─:)}╮"
+    else
+      print -r -- "╭${(l:$((W-2))::─:)}╮"
+    fi
+    lines=("${(@f)$(print -r -- $3 | bat -l md --style=plain --color=always --paging=never --wrap=character --terminal-width=$bw)}")
+    (( $#lines > n )) && { lines=("${(@)lines[1,n]}"); lines[n]='…' }
+    while (( $#lines < n )); do lines+=(''); done
+    for line in "${(@)lines}"; do
+      plain=${line//$'\e'\[[0-9;]#m/}
+      pad=$((bw-${(m)#plain})); (( pad < 0 )) && pad=0
+      print -r -- "│ ${line}"$'\e[0m'"${(l:$pad:: :)} │"
+    done
+    print -r -- "╰${(l:$((W-2))::─:)}╯"
+  }
+
+  local h1=$((R/2)) h2=$((R-R/2))
+  box ' first prompt ' $((h1-2 < 1 ? 1 : h1-2)) $f[5]
+  box ' last response ' $((h2-2 < 1 ? 1 : h2-2)) $f[6]
+
+  # ステータス: 収まれば中央寄せ、溢れたら表示幅で切り詰める
+  local s=$ts c out=
+  [[ -n $title ]] && s+=" │ $title"
+  s+=" │ $cwd${br:+ ($br)} │ ${${1:t:r}[1,8]}"
+  if (( ${(m)#s} > bw )); then
+    integer w=0
+    for c in ${(s::)s}; do
+      (( w + ${(m)#c} > bw - 1 )) && break
+      out+=$c; (( w += ${(m)#c} ))
+    done
+    s="$out…"
+  fi
+  local lp=$(( (bw-${(m)#s})/2 ))
+  local rp=$(( bw-${(m)#s}-lp ))
+  print -r -- "╭${(l:$((W-2))::─:)}╮"
+  print -r -- "│ ${(l:$lp:: :)}${s}${(l:$rp:: :)} │"
+  print -r -- "╰${(l:$((W-2))::─:)}╯"
+}
+
+list() {
+  local all=$1; shift
+  jq -nRr "$JQ_DEFS"'
+    reduce (inputs|fromjson?) as $r ({};
+      input_filename as $f
+      | .[$f] |= ((. // {}) as $s
+        | $s
+        | .cwd //= $r.cwd
+        | (if $r.timestamp then .ts = $r.timestamp else . end)
+        | (if $r.type=="ai-title" then .title = $r.aiTitle else . end)
+        | .first //= ([$r|prompt][0])))
+    | to_entries | sort_by(.value.ts) | reverse[] | select(.value.first != null) | .key as $f | .value
+    | (.title // (.first | gsub("[\\n\\t]";" "))) as $t
+    | (.cwd | if startswith($home) then "~" + .[($home|length):] else . end) as $short
+    | [$f, .cwd, (.ts|local)] + (if $all=="1" then [$short] else [] end) + [$t] | join("\t")
+  ' --arg all "$all" --arg home "$HOME" "$@"
+}
+
+if [[ $1 == --preview ]]; then
+  preview $2
+  exit
+fi
+
+all=0
+[[ $1 == -a ]] && { all=1; shift }
+
+if (( all )); then
+  files=(~/.claude/projects/*/*.jsonl(N.om))
+else
+  files=(~/.claude/projects/${${PWD:A}//[^A-Za-z0-9]/-}/*.jsonl(N.om))
+fi
+(( $#files )) || { print -u2 "cc-resume: セッションが見つかりません"; exit 1 }
+
+sel=$(list $all $files | fzf --no-select-1 --height=100% --reverse \
+  --delimiter='\t' --with-nth=3.. \
+  --preview "${(q)0} --preview {1}" --preview-window=right:60%:border-none --list-border=rounded) || exit 0
+[[ -n $sel ]] || exit 0
+
+f=${sel%%$'\t'*}
+cwd=${${(ps:\t:)sel}[2]}
+[[ -d $cwd ]] || { print -u2 "cc-resume: ディレクトリが存在しません: $cwd"; exit 1 }
+cd $cwd && exec claude --resume ${f:t:r} "$@"
